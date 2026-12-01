@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Ultrasound Light</title>
+<style>
+  :root { color-scheme: dark; --panel: rgba(12,12,14,.82); --line: rgba(255,255,255,.18); }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; background: #000; }
+  #panel { position: fixed; left: 0; right: 0; bottom: 0; box-sizing: border-box;
+    padding: 14px 16px calc(14px + env(safe-area-inset-bottom, 0px));
+    background: var(--panel); backdrop-filter: blur(8px); border-top: 1px solid var(--line); }
+  #panel.hidden { display: none; }
+  button { font: inherit; color: #fff; background: #1d6bff; border: 0; border-radius: 10px;
+    padding: 12px 16px; width: 100%; }
+  button.secondary { background: transparent; border: 1px solid var(--line); margin-top: 8px; }
+  #status { margin: 10px 0 8px; min-height: 1.4em; color: #c9c9d1; }
+  #meters { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; height: 64px; align-items: end; margin-bottom: 10px; }
+  .m { position: relative; height: 100%; background: rgba(255,255,255,.08); border-radius: 4px; overflow: hidden; }
+  .m > i { position: absolute; left: 0; right: 0; bottom: 0; height: 0; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+  .row label { flex: 1; }
+  input[type=range] { flex: 1.4; }
+  #hint { position: fixed; top: calc(10px + env(safe-area-inset-top, 0px)); left: 0; right: 0;
+    text-align: center; font-size: 12px; color: rgba(255,255,255,.5); pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="hint">Tap the screen to show controls</div>
+
+<div id="panel">
+  <button id="start">Start listening</button>
+  <div id="status">Idle. Tap Start and allow the microphone.</div>
+  <div id="meters"></div>
+  <div class="row">
+    <label for="margin">Sensitivity margin: <span id="marginVal">15</span> dB</label>
+    <input id="margin" type="range" min="6" max="40" value="15">
+  </div>
+  <div class="row">
+    <label for="hold">Keep last color when the tone stops</label>
+    <input id="hold" type="checkbox">
+  </div>
+  <button id="hide" class="secondary">Hide controls</button>
+</div>
+
+<script>
+// Must match SLOTS in generator.py
+const SLOTS = Array.from({ length: 8 }, (_, i) => 17500 + 300 * i);
+const COLORS = ['#ff1f1f', '#ff8a00', '#ffe600', '#22e04a', '#00e5ff', '#2a5bff', '#b030ff', '#ffffff'];
+
+const $ = id => document.getElementById(id);
+const stage = $('stage'), panel = $('panel'), statusEl = $('status');
+const meters = $('meters');
+SLOTS.forEach((f, i) => {
+  const m = document.createElement('div'); m.className = 'm';
+  m.title = f + ' Hz';
+  m.innerHTML = '<i style="background:' + COLORS[i] + '"></i>';
+  meters.appendChild(m);
+});
+const bars = [...meters.querySelectorAll('i')];
+
+$('margin').addEventListener('input', e => { $('marginVal').textContent = e.target.value; });
+$('hide').addEventListener('click', () => panel.classList.add('hidden'));
+stage.addEventListener('click', () => panel.classList.toggle('hidden'));
+
+let ctx, analyser, buf, binHz, wakeLock;
+let active = -1, cand = -1, candCount = 0, lastSeen = 0;
+const CONFIRM_FRAMES = 3;   // consecutive frames before a color is accepted
+const RELEASE_MS = 220;     // silence time before going dark
+
+function setColor(i) {
+  active = i;
+  stage.style.background = i < 0 ? '#000' : COLORS[i];
+}
+
+function levelAt(freq) {
+  const c = Math.round(freq / binHz);
+  let m = -Infinity;
+  for (let k = c - 1; k <= c + 1; k++) if (buf[k] > m) m = buf[k];
+  return m;
+}
+
+function loop(now) {
+  analyser.getFloatFrequencyData(buf);
+  const lv = SLOTS.map(levelAt);
+  const sorted = [...lv].sort((a, b) => a - b);
+  const floor = (sorted[3] + sorted[4]) / 2;           // median of slots ~ noise floor
+  let best = 0;
+  for (let i = 1; i < lv.length; i++) if (lv[i] > lv[best]) best = i;
+  const margin = lv[best] - floor;
+  const need = +$('margin').value;
+
+  lv.forEach((v, i) => {
+    const h = Math.max(0, Math.min(1, (v - floor) / 40));
+    bars[i].style.height = (h * 100) + '%';
+  });
+
+  if (margin >= need && lv[best] > -100) {
+    lastSeen = now;
+    if (best === cand) candCount++; else { cand = best; candCount = 1; }
+    if (candCount >= CONFIRM_FRAMES && best !== active) setColor(best);
+    statusEl.textContent = 'Hearing ' + SLOTS[best] + ' Hz (+' + margin.toFixed(0) + ' dB)';
+  } else {
+    cand = -1; candCount = 0;
+    if (active >= 0 && !$('hold').checked && now - lastSeen > RELEASE_MS) setColor(-1);
+    if (now - lastSeen > RELEASE_MS) statusEl.textContent = 'Listening... best +' + margin.toFixed(0) + ' dB';
+  }
+  requestAnimationFrame(loop);
+}
+
+async function start() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+    });
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    const src = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0;
+    analyser.minDecibels = -120;
+    analyser.maxDecibels = 0;
+    const mute = ctx.createGain(); mute.gain.value = 0;   // keeps the graph alive without feedback
+    src.connect(analyser); analyser.connect(mute); mute.connect(ctx.destination);
+    buf = new Float32Array(analyser.frequencyBinCount);
+    binHz = ctx.sampleRate / analyser.fftSize;
+    try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+    $('start').style.display = 'none';
+    statusEl.textContent = 'Listening at ' + ctx.sampleRate + ' Hz sample rate...';
+    requestAnimationFrame(loop);
+  } catch (err) {
+    statusEl.textContent = 'Microphone error: ' + err.message + '. This page must be opened over HTTPS.';
+  }
+}
+$('start').addEventListener('click', start);
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && ctx) {
+    try { await ctx.resume(); wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  }
+});
+</script>
+</body>
+</html>
